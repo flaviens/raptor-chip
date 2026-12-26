@@ -1860,6 +1860,7 @@ module tb_coherence_hub;
   logic [NHARTS-1:0] probe_window;
 
   logic [NHARTS-1:0] cbo_inval;
+  logic [NHARTS-1:0] cbo_stall;
   logic [  XLEN-1:6] cbo_block        [NHARTS];
 
   logic [NHARTS-1:0] atomic_lock_req;
@@ -1929,6 +1930,7 @@ module tb_coherence_hub;
       .probe_window_o        (probe_window),
       .cbo_inval_i           (cbo_inval),
       .cbo_block_i           (cbo_block),
+      .cbo_stall_o           (cbo_stall),
       .atomic_lock_req_i     (atomic_lock_req),
       .atomic_lock_grant_o   (atomic_lock_grant),
       .l2_probe_valid_i      (l2_probe_valid),
@@ -2205,6 +2207,50 @@ module tb_coherence_hub;
       check(l1d_valid[h][7] == 1'b0, "hart L1D was not invalidated by downstream L2 probe");
     end
     tick(1);
+
+    // 7. Verify that repeated CBOs from harts 1, 2, 3 do not starve a write from hart 0
+    for (int h = 1; h < NHARTS; h++) cbo_block[h] = (XLEN - 6)'((32'h8000_0200 >> 6) + h);
+    for (int locked = 0; locked < 2; locked++) begin
+      automatic int guard = 0;
+      atomic_lock_req[0] = (locked == 1);
+      repeat (20) begin
+        cbo_inval = 4'b1110 & ~cbo_stall;
+        tick(1);
+      end
+      wr_req_valid[0] = 1'b1;
+      wr_req_addr[0]  = XLEN'(32'h8000_0000);
+      cbo_inval       = 4'b1110 & ~cbo_stall;
+      #1;
+      while (!wr_req_ready[0] && guard < 1000) begin
+        tick(1);
+        cbo_inval = 4'b1110 & ~cbo_stall;
+        #1;
+        guard++;
+      end
+      check(wr_req_ready[0], "repeated CBOs starved a write");
+      tick(1);
+      wr_req_valid[0]    = 1'b0;
+      cbo_inval          = '0;
+      #1;
+      while (!wr_rsp_valid[0]) tick(1);
+      atomic_lock_req[0] = 1'b0;
+      tick(400);
+    end
+
+    // 8. Verify that no CBO is lost if a hart sends CBOs faster than the hub completes them
+    begin
+      automatic int sent = 0;
+      automatic logic [15:0] started = '0;
+      repeat (400) begin
+        if (out_cbo_inval) started[out_cbo_block[9:6]] = 1'b1;
+        cbo_inval[1] = (sent < 16) && !cbo_stall[1];
+        cbo_block[1] = (XLEN-6)'(32'h8000_0400 >> 6) + (XLEN-6)'(sent);
+        if (cbo_inval[1]) sent++;
+        tick(1);
+      end
+      cbo_inval = '0;
+      check(started == '1, "a CBO was lost");
+    end
 
     $display("PASS: coherence hub (NHARTS=%0d, XLEN=%0d, SubLines=%0d)", NHARTS, XLEN, SubLines);
     $finish;
