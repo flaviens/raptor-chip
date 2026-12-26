@@ -316,7 +316,10 @@ module rapt_l1d_load_fsm #(
         ptw_mode_q <= ptw_req_mode;
 `endif
       end
-      if (probe_valid_i && l1d_state == LD_D
+      // A probe kills a load in flight, so that it cannot return older data
+      // than a load before it. The oldest load has no load before it. It keeps
+      // its data, as repeated probes could starve it otherwise.
+      if (probe_valid_i && l1d_state == LD_D && !req_i.ordered
           && addr_idx == wb_i.probe_set && addr_tag == wb_i.probe_tag)
         load_killed <= 1'b1;
       if (external_hits_reservation) reservation_valid <= 1'b0;
