@@ -1950,7 +1950,11 @@ module tb_coherence_hub;
   logic            wr_rsp_q;
   logic [     3:0] wr_rsp_id_q;
 
-  assign out_mem.rd_req_ready = !rd_rsp_q;
+  // An L2 takes no read while it works on a CBO
+  logic            with_l2 = 1'b0;
+  logic [     4:0] l2_cbo_q;
+
+  assign out_mem.rd_req_ready = !rd_rsp_q && !(with_l2 && (out_cbo_inval || l2_cbo_q != '0));
   assign out_mem.rd_rsp_valid = rd_rsp_q;
   assign out_mem.rd_rsp_id    = rd_rsp_id_q;
   assign out_mem.rd_rsp_data  = rd_rsp_data_q;
@@ -1961,6 +1965,12 @@ module tb_coherence_hub;
   assign out_mem.wr_rsp_valid = wr_rsp_q;
   assign out_mem.wr_rsp_id    = wr_rsp_id_q;
   assign out_mem.wr_rsp_error = 1'b0;
+
+  always_ff @(posedge clock) begin
+    if (reset) l2_cbo_q <= '0;
+    else if (out_cbo_inval) l2_cbo_q <= '1;
+    else if (l2_cbo_q != '0) l2_cbo_q <= l2_cbo_q - 5'd1;
+  end
 
   always_ff @(posedge clock) begin
     if (reset) begin
@@ -2250,6 +2260,61 @@ module tb_coherence_hub;
       end
       cbo_inval = '0;
       check(started == '1, "a CBO was lost");
+    end
+
+    // 9. Verify that repeated CBOs from harts 2 and 3 do not starve reads of their block from harts 0 and 1
+    tick(400);
+    for (int h = 2; h < NHARTS; h++) cbo_block[h] = (XLEN - 6)'(32'h8000_0200 >> 6);
+    for (int locked = 0; locked < 2; locked++) begin
+      automatic int guard = 0;
+      atomic_lock_req[0] = (locked == 1);
+      repeat (20) begin
+        cbo_inval = 4'b1100 & ~cbo_stall;
+        tick(1);
+      end
+      for (int h = 0; h < 2; h++) begin
+        rd_req_valid[h] = 1'b1;
+        rd_req_addr[h]  = XLEN'(32'h8000_0200);
+      end
+      while (rd_req_valid[1:0] != '0 && guard < 1000) begin
+        automatic logic [1:0] done;
+        cbo_inval = 4'b1100 & ~cbo_stall;
+        #1;
+        done = rd_req_ready[1:0];
+        tick(1);
+        rd_req_valid[1:0] &= ~done;
+        guard++;
+      end
+      check(rd_req_valid[1:0] == '0, "repeated CBOs starved a read");
+      rd_req_valid       = '0;
+      cbo_inval          = '0;
+      tick(400);
+      atomic_lock_req[0] = 1'b0;
+      tick(400);
+    end
+
+    // 10. Verify that repeated CBOs of other blocks do not starve a read if the memory takes no read during CBOs.
+    // As in the core, a hart sends its CBO one cycle after it has seen cbo_stall low.
+    with_l2 = 1'b1;
+    for (int h = 1; h < NHARTS; h++) cbo_block[h] = (XLEN - 6)'((32'h8000_0200 >> 6) + h);
+    begin
+      automatic int guard = 0;
+      automatic logic [NHARTS-1:0] next_cbo = '0;
+      automatic logic done = 1'b0;
+      while (!done && guard < 1000) begin
+        cbo_inval = next_cbo;
+        rd_req_valid[0] = guard >= 40;
+        rd_req_addr[0] = XLEN'(32'h8000_0000);
+        #1;
+        next_cbo = 4'b1110 & ~cbo_stall & ~cbo_inval;
+        done = rd_req_valid[0] && rd_req_ready[0];
+        tick(1);
+        guard++;
+      end
+      check(done, "repeated CBOs of other blocks starved a read");
+      rd_req_valid[0] = 1'b0;
+      cbo_inval       = '0;
+      tick(1000);
     end
 
     $display("PASS: coherence hub (NHARTS=%0d, XLEN=%0d, SubLines=%0d)", NHARTS, XLEN, SubLines);

@@ -221,8 +221,12 @@ module rapt_coherence_hub #(
     assign cbo_pending[h]   = (cbo_fifo_cnt[h] != '0);
     assign cbo_fifo_full[h] = (cbo_fifo_cnt[h] == CboCntW'(CboFifoDepth));
   end
-  // Harts must hold their next CBO while their queue is full.
-  assign cbo_stall_o = DirectHart ? '0 : cbo_fifo_full;
+  // Harts must hold their next CBO while their queue is full. They also hold it
+  // while a read waits behind earlier CBOs of its block or for the memory, which
+  // may take no read during CBOs. Harts that repeat CBOs could otherwise starve
+  // this read.
+  logic [NHARTS-1:0] rd_waits_q;
+  assign cbo_stall_o = DirectHart ? '0 : cbo_fifo_full | {NHARTS{|rd_waits_q}};
   // A CBO that meets a full queue is lost
   `RAPT_SVA(clock, reset, HUB_CBO_FINDS_ROOM, DirectHart || !(|(cbo_inval_i & cbo_fifo_full)))
 
@@ -818,6 +822,7 @@ module rapt_coherence_hub #(
       probe_sub_q       <= '0;
       cbo_rr_q          <= '0;
       cbo_last_q        <= 1'b0;
+      rd_waits_q        <= '0;
       cbo_fifo_head     <= '0;
       cbo_fifo_tail     <= '0;
       cbo_fifo_cnt      <= '0;
@@ -835,6 +840,9 @@ module rapt_coherence_hub #(
         end
       end
     end else begin
+      rd_waits_q <= rd_req_valid_i & ~rd_req_ready_o
+          & (rd_cbo_hazard | rd_waits_q | (NHARTS'(rd_grant_valid) << rd_grant_hart));
+
       // Per-hart CBO.INVAL FIFO push/pop updates
       for (int h = 0; h < NHARTS; h++) begin
         automatic logic cbo_push = cbo_inval_i[h] && !cbo_fifo_full[h];

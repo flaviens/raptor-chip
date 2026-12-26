@@ -221,6 +221,13 @@ module formal_coherence_hub #(
   logic [NHARTS-1:0][  XLEN-1:0] prev_rd_req_addr;
   logic [NHARTS-1:0]             prev_rd_req_cach;
 
+  // The hart has seen cbo_stall_o low since its last CBO. The hub may stall it
+  // again before the next CBO arrives.
+  logic [NHARTS-1:0]             cbo_go_q;
+  always_ff @(posedge clock) begin
+    cbo_go_q <= reset ? '0 : ~cbo_inval_i & (cbo_go_q | ~cbo_stall_o);
+  end
+
   // Well-formed AXI/mem_link environment assumptions
   always_comb begin
     if (!reset) begin
@@ -233,9 +240,9 @@ module formal_coherence_hub #(
       if (out_wr_rsp_valid_i) begin
         assume (ref_out_wr_inflight);
       end
-      // A hart holds its next CBO while the hub says that the queue is full
+      // A hart sends its next CBO after it has seen cbo_stall_o low
       for (int h = 0; h < NHARTS; h++) begin
-        assume (!(cbo_stall_o[h] && cbo_inval_i[h]));
+        assume (!cbo_inval_i[h] || cbo_go_q[h]);
       end
       // Upstream read requests and L2 probes stay stable while stalled
       if (past_valid) begin
@@ -627,6 +634,8 @@ module formal_coherence_hub #(
         assert (!(cbo_inval_i[h] && (ref_cbo_cnt[h] == CboCntW'(CboFifoDepth))));
         assert (dut.cbo_fifo_cnt[h] == ref_cbo_cnt[h]);
         assert (dut.cbo_fifo_cnt[h] <= CboCntW'(CboFifoDepth));
+        // No CBO meets a full queue
+        assert (!(cbo_go_q[h] && dut.cbo_fifo_full[h]));
         assert (dut.cbo_fifo_tail[h] == (dut.cbo_fifo_head[h] + dut.cbo_fifo_cnt[h][CboPtrW-1:0]));
         // A write waits for the queued CBOs of its own hart
         if (wr_req_valid_i[h] && wr_req_ready_o[h]) assert (ref_cbo_cnt[h] == '0);
